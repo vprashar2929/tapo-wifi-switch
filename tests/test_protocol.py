@@ -13,25 +13,40 @@ BSSID = "02:00:00:00:11:22"
 RADIO = AccessPoint("Garden", BSSID, 4, 3, 2)
 
 
-@pytest.mark.parametrize("reply", [{}, {"error_code": -40211}])
-def test_unsupported_login_stops_after_probe(monkeypatch, reply):
+@pytest.mark.parametrize(
+    "replies, message",
+    [
+        ([{}], "Unsupported camera login"),
+        ([{"error_code": -40211}], "Unsupported camera login"),
+        (
+            [
+                {"error_code": -40413, "result": {"data": {"encrypt_type": ["3"]}}},
+                {"error_code": 0, "result": {"stok": "mock-session"}},
+            ],
+            "encrypted session",
+        ),
+    ],
+)
+def test_incomplete_login_sends_only_probes(monkeypatch, replies, message):
     sent = []
 
     def http(self, method, url, **kwargs):
         sent.append(json.loads(kwargs["data"]))
+        reply = replies[len(sent) - 1]
         return SimpleNamespace(status_code=200, json=lambda: reply)
 
     monkeypatch.setattr(requests.Session, "request", http)
 
     async def run():
         async with Camera("192.0.2.1", 443, "fixture") as cam:
-            with pytest.raises(Problem, match="Unsupported camera login"):
+            with pytest.raises(Problem, match=message):
                 await cam.status()
 
     asyncio.run(run())
-    (probe,) = sent
-    assert probe["method"] == "login"
-    assert set(probe["params"]) == {"username", "cnonce", "encrypt_type"}
+    assert len(sent) == len(replies)
+    for probe in sent:
+        assert probe["method"] == "login"
+        assert set(probe["params"]) == {"username", "cnonce", "encrypt_type"}
 
 
 @pytest.fixture

@@ -34,6 +34,13 @@ class _LocalTransport(pyTapo):
             raise Problem("Unsupported camera login. Check the IP and encrypted login support.")
         return True
 
+    async def authenticate(self, retry=False):
+        result = await super().authenticate(retry)
+        # PyTapo skips command encryption if login returned only a session token.
+        if self.seq is None:
+            raise Problem("Camera login did not establish an encrypted session.")
+        return result
+
     def _request(self, method, url, **kwargs):
         if not self.session:
             self.session = requests.Session()
