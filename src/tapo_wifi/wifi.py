@@ -150,8 +150,8 @@ def choose(scan: Scan, ssid: str, bssid: str | None, interface: str | None) -> A
 
 def join_payload(ap: AccessPoint, public_key: str, password: bytes) -> dict:
     """Build a single authenticated camera's onboarding.connect payload."""
-    if not 8 <= len(password) <= 63 or any(c in password for c in (b"\0", b"\n", b"\r")):
-        raise Problem("Expected a single WPA2 passphrase of 8 to 63 UTF-8 bytes.")
+    if not re.fullmatch(rb"[ -~]{8,63}", password):
+        raise Problem("Expected a WPA2 passphrase of 8 to 63 printable ASCII characters.")
     try:
         encoded = public_key.strip().encode("ascii")
         if encoded.startswith(b"-----BEGIN"):

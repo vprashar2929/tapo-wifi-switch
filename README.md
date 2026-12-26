@@ -36,7 +36,7 @@ tapo-wifi switch 192.0.2.10 --ssid 'Garden WiFi' --apply
 
 The CLI checks the selected radio and camera again, then sends one standalone `connectAp` request. A brief video interruption is normal. The tool reconnects at the original IP and confirms that the same camera reports the requested SSID. An acknowledgement or disconnect alone is inconclusive. An already connected camera is left alone.
 
-Use `--port` for a nonstandard control port. If the camera encodes the current SSID in Base64, supply `--base64-status` consistently on all commands. Run `tapo-wifi switch --help` for all options.
+Use `--port` for a nonstandard control port. Supply the actual network name. The CLI compares it with both plain and Base64 status reports. Run `tapo-wifi switch --help` for all options.
 
 ## When the camera reports zero networks
 
@@ -54,14 +54,16 @@ This fallback requires an empty camera list, an exact SSID and BSSID match, and 
 
 ## Compatibility
 
-The underlying procedure was used successfully on these two devices without a reset. The packaged CLI has been tested against simulated devices. Firmware, regional hardware and network configuration can change the result.
+Earlier scripts moved both cameras below without a reset. The packaged CLI passed `status` and `scan` on both cameras, including the C500's Linux adapter fallback. Its live join has only been tested with simulated cameras.
 
 | Camera | Hardware | Firmware | Source of target radio data |
 | --- | --- | --- | --- |
 | Tapo C100 | V4 | 1.9.1 | Camera scan |
 | Tapo C500 | V1 | 1.3.7 | Linux Wi-Fi adapter after an empty camera scan |
 
-The current scope is a configured, directly reachable IPv4 camera with PyTapo's classic local transport and WPA2-Personal (camera auth 4, encryption 3). Use a 2.4 GHz network for the listed cameras. WPA3-only, enterprise, open networks, hidden SSID provisioning, hub children and factory setup are outside the tested workflow. The passphrase must be 8–63 UTF-8 bytes. Other models are unverified.
+For the C500 migration, a spare adapter first joined the exact access point to confirm the BSSID and password. The CLI uses the adapter only to scan. Check the password separately.
+
+The CLI requires a directly reachable IPv4 camera with PyTapo's encrypted local login and WPA2-Personal (camera auth 4, encryption 3). Use a 2.4 GHz network and a passphrase of 8–63 printable ASCII characters. WPA3-only, enterprise and open networks are unsupported. Other models, hidden SSIDs, hub children and factory setup are unverified.
 
 ## If the camera disappears
 
@@ -109,6 +111,6 @@ Tests use synthetic camera records and block network connections. PyTapo is pinn
 
 ## Credits and license
 
-Built with [PyTapo](https://github.com/JurajNyiri/pytapo) and [cryptography](https://cryptography.io/). The [python-kasa SmartCam implementation](https://github.com/python-kasa/python-kasa/blob/0.13.0/kasa/smartcam/smartcamdevice.py) and [AutoMas0n's C200 migration experiment](https://github.com/AutoMas0n/orangepi5/blob/5b8d57991a8f94802f47f4b64c95a80d4ec05e11/docker/homeassistant/tapo-c200/network/migrate-wifi.py) informed the standalone request and `unique_key` flag. The empty-scan method uses a nominal camera signal category of 2 because the camera supplies no measurement.
+Built with [PyTapo](https://github.com/JurajNyiri/pytapo) and [cryptography](https://cryptography.io/). python-kasa documents the [standalone requests](https://github.com/python-kasa/python-kasa/blob/0.13.0/kasa/protocols/smartprotocol.py#L93-L99) and [SmartCam payload](https://github.com/python-kasa/python-kasa/blob/0.13.0/kasa/smartcam/smartcamdevice.py#L362-L379). The `unique_key` flag follows [AutoMas0n's C200 experiment](https://github.com/AutoMas0n/orangepi5/blob/5b8d57991a8f94802f47f4b64c95a80d4ec05e11/docker/homeassistant/tapo-c200/network/migrate-wifi.py#L109). The empty-scan method uses a nominal signal category of 2 because the camera supplies no measurement.
 
-Independent community project. No affiliation with TP-Link. Released under the [MIT License](LICENSE).
+Independent community project. No affiliation with TP-Link. This project's code is [MIT licensed](LICENSE). PyTapo also installs python-kasa (GPL-3.0-or-later).

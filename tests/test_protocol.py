@@ -4,16 +4,68 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from pytapo.const import EncryptionMethod
 
-from tapo_wifi.camera import Camera, Rejected, Unavailable
+from tapo_wifi.camera import Camera, Rejected, Unavailable, _LocalTransport
 from tapo_wifi.wifi import AccessPoint, Problem, Scan, choose, join_payload, local_networks, mac
 
 BSSID = "02:00:00:00:11:22"
 RADIO = AccessPoint("Garden", BSSID, 4, 3, 2)
 
 
+@pytest.mark.parametrize("reply", [{}, {"error_code": -40211}])
+def test_unsupported_login_stops_after_probe(monkeypatch, reply):
+    sent = []
+
+    def http(self, method, url, **kwargs):
+        sent.append(json.loads(kwargs["data"]))
+        return SimpleNamespace(status_code=200, json=lambda: reply)
+
+    monkeypatch.setattr(requests.Session, "request", http)
+
+    async def run():
+        async with Camera("192.0.2.1", 443, "fixture") as cam:
+            with pytest.raises(Problem, match="Unsupported camera login"):
+                await cam.status()
+
+    asyncio.run(run())
+    (probe,) = sent
+    assert probe["method"] == "login"
+    assert set(probe["params"]) == {"username", "cnonce", "encrypt_type"}
+
+
+@pytest.fixture
+def secure_session(monkeypatch):
+    def login(self):
+        self.stok = "mock-session"
+        self.isSecureConnectionCached = True
+        self.passwordEncryptionMethod = EncryptionMethod.SHA256
+        self.cnonce = "fixture"
+        self.seq = 1
+        self.lsk = self.ivb = bytes(16)
+
+    monkeypatch.setattr(_LocalTransport, "_refreshStok", login)
+
+
+def test_expired_session_retries_read(monkeypatch, secure_session):
+    replies = iter(
+        [{"error_code": -40401}, {"error_code": 0, "result": {"onboarding": {"ap_list": []}}}]
+    )
+
+    def http(self, method, url, **kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: next(replies))
+
+    monkeypatch.setattr(requests.Session, "request", http)
+
+    async def run():
+        async with Camera("192.0.2.1", 443, "fixture") as cam:
+            assert (await cam.scan()).networks == ()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("outcome", ["reset", "invalid-json", "retry-code", "ok"])
-def test_real_pytapo_http_layer_cannot_replay_join(outcome, monkeypatch):
+def test_real_pytapo_http_layer_cannot_replay_join(outcome, monkeypatch, secure_session):
     """Use PyTapo's real retry paths and a synthetic session, with HTTP mocked."""
     requests_seen = []
 
@@ -37,8 +89,6 @@ def test_real_pytapo_http_layer_cannot_replay_join(outcome, monkeypatch):
 
     async def run():
         async with Camera("192.0.2.1", 443, "fixture") as cam:
-            cam.transport.stok = "mock-session"
-            cam.transport.isSecureConnectionCached = False
             params = {"onboarding": {"connect": {"ssid": "Garden"}}}
             if outcome == "ok":
                 await cam.join(params)
@@ -50,7 +100,7 @@ def test_real_pytapo_http_layer_cannot_replay_join(outcome, monkeypatch):
 
     asyncio.run(run())
     (only,) = requests_seen
-    assert only["method"] == "connectAp"
+    assert only["method"] == "securePassthrough"
 
 
 @pytest.mark.parametrize(
@@ -117,7 +167,23 @@ def test_keep_original_camera_bssid_and_shape(public_key):
     assert result["unique_key"] == 1
 
 
-@pytest.mark.parametrize("password", [b"1234567", b"x" * 64, b"eight\x00chars", b"eight\nchars"])
+@pytest.mark.parametrize("password", [b" ~123456", b"x" * 63])
+def test_valid_passphrase_boundaries(public_key, password):
+    join_payload(RADIO, public_key, password)
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        b"1234567",
+        b"x" * 64,
+        b"eight\x00chars",
+        b"eight\nchars",
+        b"eight\x7fchars",
+        "smart’quote".encode(),
+        "hidden\u00a0space".encode(),
+    ],
+)
 def test_invalid_passphrase_stops_before_join(public_key, password):
     with pytest.raises(Problem, match="passphrase"):
         join_payload(RADIO, public_key, password)

@@ -7,10 +7,9 @@ from dataclasses import dataclass
 
 import requests
 from pytapo.const import MAX_LOGIN_RETRIES
-from pytapo.logger import Logger
 from pytapo.transport.pytapo.const import TRANSIENT_REQUEST_RETRIES
+from pytapo.transport.pytapo.pytapo import pyTapo
 from pytapo.transport.pytapo.TlsAdapter import TlsAdapter
-from pytapo.transport.transport import Transport
 
 from .wifi import Problem, Scan, mac
 
@@ -23,22 +22,17 @@ class Unavailable(Problem):
     """There was no reliable answer from the camera."""
 
 
-class _LocalTransport(Transport):
+class _LocalTransport(pyTapo):
     """Pin PyTapo's HTTP behaviour for the lifetime of this camera session."""
 
     def __init__(self, host: str, port: int, password: str):
-        super().__init__(
-            host,
-            port,
-            "admin",
-            password,
-            Logger(),
-            method="pytapo",
-            asyncHandler=None,
-            cloudPassword=password,
-            reuseSession=True,
-            retryStok=False,
-        )
+        super().__init__(host, port, "admin", password, asyncHandler=None, retryStok=False)
+
+    def _isSecureConnection(self):
+        # PyTapo's legacy fallback would send a reusable password hash.
+        if not super()._isSecureConnection():
+            raise Problem("Unsupported camera login. Check the IP and encrypted login support.")
+        return True
 
     def _request(self, method, url, **kwargs):
         if not self.session:
@@ -68,6 +62,9 @@ class Status:
     mac: str
     ssid: str
 
+    def matches_ssid(self, name: str) -> bool:
+        return self.ssid == name or self.ssid == base64.b64encode(name.encode()).decode("ascii")
+
     def describe(self) -> str:
         return (
             f"{self.model!r}  HW {self.hardware!r}  FW {self.firmware!r}\n"
@@ -76,10 +73,9 @@ class Status:
 
 
 class Camera:
-    def __init__(self, host: str, port: int, password: str, base64_status: bool = False):
+    def __init__(self, host: str, port: int, password: str):
         self.transport = _LocalTransport(host, port, password)
         self.terminal = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-        self.base64_status = base64_status
         self.submitted = False
 
     async def __aenter__(self):
@@ -90,9 +86,11 @@ class Camera:
 
     async def _call(self, body: dict) -> dict:
         try:
-            # Setting the counter to the limit disables PyTapo's recursive
-            # send on a timeout, reset, expired session or malformed response.
-            response = await self.transport.send(body, retry=MAX_LOGIN_RETRIES)
+            # Reads can renew an expired session. Never replay a join.
+            retry = MAX_LOGIN_RETRIES if body["method"] == "connectAp" else 0
+            response = await self.transport.send(body, retry=retry)
+        except Problem:
+            raise
         except Exception as exc:
             # PyTapo exceptions can contain full requests and authentication data.
             if str(exc).startswith(("Invalid authentication data", "Temporary Suspension")):
@@ -121,8 +119,6 @@ class Camera:
         try:
             info = device.get("device_info", {}).get("basic_info", device)
             raw = network["ssid"]
-            if self.base64_status:
-                raw = base64.b64decode(raw, validate=True).decode("utf-8")
             if (
                 not isinstance(raw, str)
                 or not raw

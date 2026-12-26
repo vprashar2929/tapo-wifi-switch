@@ -36,9 +36,9 @@ class Fake:
         return [r for r in self.calls if r["method"] == "connectAp"]
 
     async def send(self, body, *, retry):
-        assert retry == camera.MAX_LOGIN_RETRIES
         self.calls.append(body)
         method = body["method"]
+        assert retry == (camera.MAX_LOGIN_RETRIES if method == "connectAp" else 0)
         if method == "multipleRequest":
             (query,) = body["params"]["requests"]
             if query["method"] == "getDeviceInfo":
@@ -134,15 +134,18 @@ def test_c500_empty_scan(cam, monkeypatch, capsys):
     assert "coverage is unknown" in capsys.readouterr().out
 
 
-def test_status_encoding(cam, capsys):
+def test_encoded_source_and_readback(cam, capsys):
     cam.network = base64.b64encode(SOURCE.encode()).decode()
-    assert cli.main(["status", IP, "--base64-status"]) == 0
-    assert SOURCE in capsys.readouterr().out
-
-
-def test_already_there_is_idempotent(cam):
-    cam.network = TARGET
+    cam.after = base64.b64encode(TARGET.encode()).decode()
     assert cli.main(LIVE) == 0
+    assert len(cam.joins) == 1 and "Verified" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reported", [TARGET, base64.b64encode(TARGET.encode()).decode()])
+def test_already_there_is_idempotent(cam, reported, capsys):
+    cam.network = reported
+    assert cli.main(LIVE) == 0
+    assert "Already on" in capsys.readouterr().out
     assert not cam.joins and len(cam.prompts) == 1
 
 

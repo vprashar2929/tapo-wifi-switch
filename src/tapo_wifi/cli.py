@@ -39,11 +39,6 @@ def parser() -> argparse.ArgumentParser:
             help="Private file containing the Tapo admin password",
         )
         cmd.add_argument("--expect-mac", help="Require this camera MAC address")
-        cmd.add_argument(
-            "--base64-status",
-            action="store_true",
-            help="Decode a camera that reports its current SSID in Base64",
-        )
         if name in ("scan", "switch"):
             cmd.add_argument(
                 "--interface",
@@ -145,7 +140,7 @@ async def verify(args, password: str, before: Status) -> int:
     while time.monotonic() < deadline:
         await asyncio.sleep(min(5, max(0, deadline - time.monotonic())))
         try:
-            async with Camera(str(args.host), args.port, password, args.base64_status) as camera:
+            async with Camera(str(args.host), args.port, password) as camera:
                 after = await camera.status()
         except Unavailable:
             continue
@@ -156,8 +151,8 @@ async def verify(args, password: str, before: Status) -> int:
             print("The original IP now belongs to another device.", file=sys.stderr)
             break
         last = after.ssid
-        if last == args.ssid:
-            print(f"Verified {before.mac} on {last!r} at {args.host}.")
+        if after.matches_ssid(args.ssid):
+            print(f"Verified {before.mac} on {args.ssid!r} at {args.host}.")
             return 0
     if last is not None:
         print(f"Last reported network {last!r}.", file=sys.stderr)
@@ -171,7 +166,7 @@ async def verify(args, password: str, before: Status) -> int:
 async def execute(args) -> int:
     validate(args)
     password = secret(args.camera_password_file, "Camera admin password")
-    async with Camera(str(args.host), args.port, password, args.base64_status) as camera:
+    async with Camera(str(args.host), args.port, password) as camera:
         current = await camera.status()
         if args.expect_mac and args.expect_mac != current.mac:
             raise Problem("Camera MAC mismatch. Check the address.")
@@ -188,10 +183,10 @@ async def execute(args) -> int:
                 print("No networks returned. On Linux, try --interface with a Wi-Fi adapter.")
             return 0
 
-        if current.ssid == args.ssid:
+        if current.matches_ssid(args.ssid):
             print("Already on the requested SSID. No change sent.")
             return 0
-        if args.from_ssid and args.from_ssid != current.ssid:
+        if args.from_ssid and not current.matches_ssid(args.from_ssid):
             raise Problem("The camera is not on the expected source network.")
 
         scan = await camera.scan()
