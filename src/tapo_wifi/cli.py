@@ -4,13 +4,10 @@ import argparse
 import asyncio
 import getpass
 import ipaddress
-import os
-import stat
 import sys
 import time
 import warnings
 from importlib.metadata import version
-from pathlib import Path
 
 from .camera import Camera, Rejected, Status, Unavailable
 from .wifi import Problem, choose, join_payload, local_networks, mac, validate_ssid
@@ -32,12 +29,6 @@ def parser() -> argparse.ArgumentParser:
         cmd = commands.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
         cmd.add_argument("host", metavar="CAMERA_IP", type=ipaddress.IPv4Address)
         cmd.add_argument("--port", type=int, default=443, help="Camera control port (default 443)")
-        cmd.add_argument(
-            "--camera-password-file",
-            type=Path,
-            metavar="FILE",
-            help="Private file containing the Tapo admin password",
-        )
         cmd.add_argument("--expect-mac", help="Require this camera MAC address")
         if name in ("scan", "switch"):
             cmd.add_argument(
@@ -51,19 +42,7 @@ def parser() -> argparse.ArgumentParser:
                 "--bssid",
                 help="Target access point MAC, required for local scans or duplicate names",
             )
-            cmd.add_argument("--from-ssid", help="Require this current network before switching")
             cmd.add_argument("--apply", action="store_true", help="Submit one live network change")
-            cmd.add_argument(
-                "--wifi-password-file",
-                type=Path,
-                metavar="FILE",
-                help="Private file containing the target Wi-Fi password (live only)",
-            )
-            cmd.add_argument(
-                "--yes",
-                action="store_true",
-                help="Skip confirmation with --apply, --expect-mac, --from-ssid and --bssid",
-            )
             cmd.add_argument(
                 "--wait",
                 type=int,
@@ -84,53 +63,29 @@ def validate(args):
     validate_ssid(args.ssid)
     if args.bssid is not None:
         args.bssid = mac(args.bssid)
-    if args.from_ssid is not None:
-        validate_ssid(args.from_ssid)
-    if args.yes and not (args.apply and args.expect_mac and args.from_ssid and args.bssid):
-        raise Problem("--yes requires --apply, --expect-mac, --from-ssid and --bssid.")
-    if args.wifi_password_file and not args.apply:
-        raise Problem("Dry runs use a dummy password. Omit --wifi-password-file.")
     if not 1 <= args.wait <= 600:
         raise Problem("--wait must be between 1 and 600 seconds.")
 
 
-def secret(path: Path | None, label: str) -> str:
-    if path is not None:
+def secret(label: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
         try:
-            with path.open("rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise Problem(f"Use a regular file for the {label}.")
-                if os.name == "posix" and info.st_mode & 0o077:
-                    raise Problem(f"Restrict the {label} file to its owner (chmod 600).")
-                raw = stream.read(4097)
-            if len(raw) > 4096:
-                raise Problem(f"The {label} file is too large.")
-            value = raw.decode().removesuffix("\n").removesuffix("\r")
-        except (OSError, UnicodeError) as exc:
-            raise Problem(f"Could not read the {label} file as UTF-8.") from exc
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            try:
-                value = getpass.getpass(f"{label} (hidden) ")
-            except (getpass.GetPassWarning, EOFError, OSError) as exc:
-                raise Problem(f"Cannot prompt securely. Provide a private {label} file.") from exc
-    if not value or any(c in value for c in "\r\n\0"):
-        raise Problem(f"Expected one non-empty line for the {label}.")
+            value = getpass.getpass(f"{label} (hidden) ")
+        except (getpass.GetPassWarning, EOFError, OSError) as exc:
+            raise Problem("Cannot prompt securely. Run this in an interactive terminal.") from exc
+    if not value:
+        raise Problem(f"{label} cannot be empty.")
     return value
 
 
-def confirm(args, current: Status):
+def confirm(current: Status):
     print("The camera may go offline and require physical recovery. Keep the old Wi-Fi on.")
-    if not args.yes:
-        if not sys.stdin.isatty():
-            raise Problem(
-                "Live changes require interactive confirmation or the guarded --yes option."
-            )
-        entered = input(f"Type the camera MAC {current.mac} to switch, or press Enter to cancel  ")
-        if not entered or mac(entered.strip()) != current.mac:
-            raise Problem("Cancelled. No change sent.")
+    if not sys.stdin.isatty():
+        raise Problem("Live changes require interactive confirmation.")
+    entered = input(f"Type the camera MAC {current.mac} to switch, or press Enter to cancel  ")
+    if entered.strip().upper().replace("-", ":") != current.mac:
+        raise Problem("Cancelled. No change sent.")
 
 
 async def verify(args, password: str, before: Status) -> int:
@@ -150,12 +105,12 @@ async def verify(args, password: str, before: Status) -> int:
         if after.mac != before.mac or after.model != before.model:
             print("The original IP now belongs to another device.", file=sys.stderr)
             break
-        last = after.ssid
+        last = after.describe_ssid()
         if after.matches_ssid(args.ssid):
             print(f"Verified {before.mac} on {args.ssid!r} at {args.host}.")
             return 0
     if last is not None:
-        print(f"Last reported network {last!r}.", file=sys.stderr)
+        print(f"Last reported network {last}.", file=sys.stderr)
     print(
         f"Switch unverified. Check DHCP for {before.mac} and run status before trying again.",
         file=sys.stderr,
@@ -165,7 +120,7 @@ async def verify(args, password: str, before: Status) -> int:
 
 async def execute(args) -> int:
     validate(args)
-    password = secret(args.camera_password_file, "Camera admin password")
+    password = secret("Camera admin password")
     async with Camera(str(args.host), args.port, password) as camera:
         current = await camera.status()
         if args.expect_mac and args.expect_mac != current.mac:
@@ -186,8 +141,6 @@ async def execute(args) -> int:
         if current.matches_ssid(args.ssid):
             print("Already on the requested SSID. No change sent.")
             return 0
-        if args.from_ssid and not current.matches_ssid(args.from_ssid):
-            raise Problem("The camera is not on the expected source network.")
 
         scan = await camera.scan()
         target = choose(scan, args.ssid, args.bssid, args.interface)
@@ -200,8 +153,8 @@ async def execute(args) -> int:
             print("Dry run passed. No Wi-Fi password tested or change sent. Use --apply to switch.")
             return 0
 
-        confirm(args, current)
-        wifi = secret(args.wifi_password_file, "Wi-Fi password").encode()
+        confirm(current)
+        wifi = secret("Wi-Fi password").encode()
         # Pin the previewed radio, even when it was the only match before confirmation.
         fresh = await camera.scan()
         checked = choose(fresh, args.ssid, target.bssid, args.interface)
@@ -210,7 +163,7 @@ async def execute(args) -> int:
         payload = join_payload(checked, fresh.public_key, wifi)
         if await camera.status() != current:
             raise Problem("Camera identity or network changed during confirmation.")
-        print("Submitting one Wi-Fi change…", flush=True)
+        print("Submitting one Wi-Fi change...", flush=True)
         try:
             await camera.join(payload)
         except Unavailable:
@@ -231,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Interrupted. Check status before retrying a live switch.", file=sys.stderr)
         return 130
     except Problem as exc:
-        print(f"Error — {exc}", file=sys.stderr)
+        print(f"Error: {exc}", file=sys.stderr)
         return 3 if isinstance(exc, Rejected) else 2
     except Exception:
         # Never dump a dependency exception that may contain credentials or a session URL.

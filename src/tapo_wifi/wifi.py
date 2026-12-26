@@ -129,15 +129,12 @@ def local_networks(interface: str) -> tuple[AccessPoint, ...]:
 
 
 def choose(scan: Scan, ssid: str, bssid: str | None, interface: str | None) -> AccessPoint:
-    validate_ssid(ssid)
     networks = scan.networks
     if not networks:
         if not interface or not bssid:
             raise Problem("Empty camera scan. A local fallback needs both --interface and --bssid.")
         networks = local_networks(interface)
-    candidates = [
-        ap for ap in networks if ap.ssid == ssid and (not bssid or ap.bssid == mac(bssid))
-    ]
+    candidates = [ap for ap in networks if ap.ssid == ssid and (not bssid or ap.bssid == bssid)]
     if not candidates:
         raise Problem("The requested SSID and access point were not found. Run scan again.")
     if len(candidates) > 1:

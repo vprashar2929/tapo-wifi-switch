@@ -101,8 +101,6 @@ def test_pytapo_cannot_replay_join(logged_in, monkeypatch, outcome):
     params = {"onboarding": {"connect": {"ssid": "Garden"}}}
     with pytest.raises(Rejected if outcome == "expired" else Unavailable):
         asyncio.run(logged_in.join(params))
-    with pytest.raises(Problem, match="second join"):
-        asyncio.run(logged_in.join(params))
     ((session, url, request),) = sent
     assert json.loads(request["data"])["method"] == "securePassthrough"
     assert session.trust_env is False

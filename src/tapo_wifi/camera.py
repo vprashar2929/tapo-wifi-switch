@@ -72,10 +72,19 @@ class Status:
     def matches_ssid(self, name: str) -> bool:
         return self.ssid == name or self.ssid == base64.b64encode(name.encode()).decode("ascii")
 
+    def describe_ssid(self) -> str:
+        # Some firmware reports the name as Base64, and nothing in the reply says so.
+        try:
+            name = base64.b64decode(self.ssid, validate=True).decode()
+        except ValueError:
+            name = ""
+        hint = f" (decodes to {name!r})" if name and name.isprintable() else ""
+        return f"{self.ssid!r}{hint}"
+
     def describe(self) -> str:
         return (
             f"{self.model!r}  HW {self.hardware!r}  FW {self.firmware!r}\n"
-            f"Camera MAC {self.mac}  Wi-Fi {self.ssid!r}"
+            f"Camera MAC {self.mac}  Wi-Fi {self.describe_ssid()}"
         )
 
 
@@ -83,7 +92,6 @@ class Camera:
     def __init__(self, host: str, port: int, password: str):
         self.transport = _LocalTransport(host, port, password)
         self.terminal = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-        self.submitted = False
 
     async def __aenter__(self):
         return self
@@ -143,6 +151,7 @@ class Camera:
             raise Problem("Camera identity or Wi-Fi status was incomplete.") from exc
 
     def _standalone(self, method: str, params: dict) -> dict:
+        # python-kasa found that scanApList and connectAp fail inside multipleRequest.
         return {
             "method": method,
             "params": params,
@@ -155,7 +164,4 @@ class Camera:
         return Scan.parse(await self._call(query))
 
     async def join(self, payload: dict) -> None:
-        if self.submitted:
-            raise Problem("Refusing a second join in this session.")
-        self.submitted = True
         await self._call(self._standalone("connectAp", payload))
