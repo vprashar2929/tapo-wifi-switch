@@ -1,5 +1,6 @@
 """Only synthetic devices. An accidental HTTP call must fail the test."""
 
+import asyncio
 import socket
 
 import pytest
@@ -12,6 +13,10 @@ def offline(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Unexpected network access during offline tests")
 
+    async def skip_delay(_):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", skip_delay)
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
 

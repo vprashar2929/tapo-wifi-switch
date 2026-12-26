@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import json
 from types import SimpleNamespace
@@ -20,9 +19,10 @@ LIVE = [*SWITCH, "--apply", "--yes", "--expect-mac", CAM, "--from-ssid", SOURCE,
 
 class Fake:
     def __init__(self, public_key):
-        self.info = dict(mac=CAM, device_model="C100", hw_version="4.0", sw_version="1.9.1")
+        self.info = dict(mac=CAM, device_model="C100")
+        self.device = {"device_info": {"basic_info": self.info}}
         self.network = SOURCE
-        self.ap = dict(ssid=TARGET, bssid=AP, auth=4, encryption=3, rssi=2)
+        self.ap = dict(ssid=TARGET, bssid=AP, auth=4, encryption=3, rssi=3)
         self.rows = [self.ap]
         self.key = public_key
         self.calls = []
@@ -30,39 +30,32 @@ class Fake:
         self.lost_reply = False
         self.rejection = 0
         self.after = TARGET
+        self.after_mac = CAM
 
     @property
     def joins(self):
         return [r for r in self.calls if r["method"] == "connectAp"]
 
-    async def send(self, body, *, retry):
+    async def send(self, body, retry):
         self.calls.append(body)
         method = body["method"]
         assert retry == (camera.MAX_LOGIN_RETRIES if method == "connectAp" else 0)
         if method == "multipleRequest":
             (query,) = body["params"]["requests"]
             if query["method"] == "getDeviceInfo":
-                data = {"device_info": {"basic_info": self.info.copy()}}
+                reply = {"error_code": 0, "result": self.device}
             else:
                 assert query["method"] == "getConnectionType"
-                data = {"ssid": self.network, "link_type": "wifi"}
-            return {"error_code": 0, "result": {"responses": [{"error_code": 0, "result": data}]}}
+                reply = {"result": {"ssid": self.network, "link_type": "wifi"}}
+            return {"error_code": 0, "result": {"responses": [reply]}}
         if method == "scanApList":
-            return {
-                "error_code": 0,
-                "result": {
-                    "onboarding": {
-                        "scan": {
-                            "ap_list": self.rows,
-                            "public_key": self.key,
-                        }
-                    }
-                },
-            }
+            scan = {"ap_list": self.rows, "public_key": self.key}
+            return {"error_code": 0, "result": {"onboarding": {"scan": scan}}}
         assert method == "connectAp"
         if self.rejection:
             return {"error_code": self.rejection, "detail": ADMIN}
         self.network = self.after
+        self.info["mac"] = self.after_mac
         if self.lost_reply:
             raise ConnectionError(f"{WIFI} {ADMIN} session-private")
         return {"error_code": 0}
@@ -76,16 +69,12 @@ def cam(public_key, monkeypatch):
         fake.prompts.append(label)
         return WIFI if "Wi-Fi" in label else ADMIN
 
-    async def skip_delay(_):
-        pass
-
     async def send(self, body, retry):
         assert self.host == IP and self.password == ADMIN
-        return await fake.send(body, retry=retry)
+        return await fake.send(body, retry)
 
     monkeypatch.setattr(camera._LocalTransport, "send", send)
     monkeypatch.setattr(cli.getpass, "getpass", prompt)
-    monkeypatch.setattr(asyncio, "sleep", skip_delay)
     return fake
 
 
@@ -100,9 +89,8 @@ def test_preview_and_read_commands(cam, command, capsys):
         assert "Dry run passed" in out
 
 
-@pytest.mark.parametrize("disconnected", [False, True])
-def test_apply_single_join_and_read_back(cam, capsys, disconnected):
-    cam.lost_reply = disconnected
+def test_lost_reply_verifies_without_resending(cam, capsys):
+    cam.lost_reply = True
     assert cli.main(LIVE) == 0
     (join,) = cam.joins
     assert join["terminal_uuid"] == next(
@@ -110,8 +98,8 @@ def test_apply_single_join_and_read_back(cam, capsys, disconnected):
     )
     assert isinstance(join["request_time_milis"], int)
     params = join["params"]["onboarding"]["connect"]
-    assert params["unique_key"] == 1 and params["ssid"] == TARGET
-    assert wifi.mac(params["bssid"]) == AP
+    assert cam.ap.items() <= params.items()
+    assert params["unique_key"] == 1
     assert len(base64.b64decode(params["password"], validate=True)) == 256
     assert WIFI not in json.dumps(cam.calls)
     output = capsys.readouterr()
@@ -121,14 +109,24 @@ def test_apply_single_join_and_read_back(cam, capsys, disconnected):
 
 
 def test_c500_empty_scan(cam, monkeypatch, capsys):
-    cam.info.update(device_model="C500", hw_version="1.0", sw_version="1.3.7")
+    cam.device = {"device_model": "C500", "mac": CAM.replace(":", "-")}
     cam.rows = []
 
     def nmcli(cmd, **kwargs):
         assert cmd[:2] == ["nmcli", "--terse"] and "wlan0" in cmd and "list" in cmd
-        return SimpleNamespace(stdout=f"2422 MHz:WPA2:{AP}:{TARGET}\n")
+        return SimpleNamespace(
+            stdout=(
+                f"5300 MHz:WPA2:{AP}:Wrong band\n"
+                f"2412 MHz:WPA2 WPA3:{AP}:Mixed mode\n"
+                f"2437 MHz:WPA2 802.1X:{AP}:Enterprise\n"
+                f"2452 MHz:--:{AP}:Open\n"
+                f"2422 MHz:WPA2:{AP}:{TARGET}\n"
+            )
+        )
 
     monkeypatch.setattr(wifi.subprocess, "run", nmcli)
+    (ap,) = wifi.local_networks("wlan0")
+    assert ap.ssid == TARGET and ap.local
     assert cli.main([*LIVE, "--interface", "wlan0"]) == 0
     assert len(cam.joins) == 1
     assert "coverage is unknown" in capsys.readouterr().out
@@ -157,25 +155,14 @@ def test_explicit_rejection_no_retry(cam, capsys):
     assert ADMIN not in result.err
 
 
-def test_ack_is_not_verification(cam, monkeypatch, capsys):
-    cam.after = SOURCE
+@pytest.mark.parametrize("ssid, mac", [(SOURCE, CAM), (TARGET, "02:00:00:00:00:30")])
+def test_verification_requires_target_and_original_camera(cam, monkeypatch, capsys, ssid, mac):
+    cam.after = ssid
+    cam.after_mac = mac
     ticks = iter([0, 0, 0, 120])
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     assert cli.main(LIVE) == 4
     assert len(cam.joins) == 1 and "unverified" in capsys.readouterr().err
-
-
-def test_different_device_after_switch(cam, monkeypatch):
-    orig = cam.send
-
-    async def changed(body, *, retry):
-        if cam.joins:
-            cam.info["mac"] = "02:00:00:00:00:30"
-        return await orig(body, retry=retry)
-
-    monkeypatch.setattr(cam, "send", changed)
-    assert cli.main(LIVE) == 4
-    assert len(cam.joins) == 1
 
 
 @pytest.mark.parametrize("change", ["camera", "source", "target", "security", "key"])
