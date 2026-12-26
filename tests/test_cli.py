@@ -1,5 +1,6 @@
 import base64
 import json
+import signal
 from types import SimpleNamespace
 
 import pytest
@@ -165,10 +166,12 @@ def test_verification_requires_target_and_original_camera(cam, monkeypatch, caps
     assert len(cam.joins) == 1 and "unverified" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("change", ["camera", "source", "target", "security", "key"])
+@pytest.mark.parametrize("change", ["camera", "source", "target", "security", "key", "ctrl-c"])
 def test_change_during_confirmation_stops_join(cam, monkeypatch, change):
     def prompt(label):
         if "Wi-Fi" in label:
+            if change == "ctrl-c":
+                signal.raise_signal(signal.SIGINT)
             if change == "camera":
                 cam.info["mac"] = "02:00:00:00:00:30"
             if change == "source":
@@ -183,7 +186,7 @@ def test_change_during_confirmation_stops_join(cam, monkeypatch, change):
         return ADMIN
 
     monkeypatch.setattr(cli.getpass, "getpass", prompt)
-    assert cli.main(LIVE) == 2
+    assert cli.main(LIVE) == (130 if change == "ctrl-c" else 2)
     assert not cam.joins
 
 
@@ -194,6 +197,14 @@ def test_noninteractive_needs_all_guards(cam, arg):
     del cmd[idx : idx + 2]
     assert cli.main(cmd) == 2
     assert not cam.calls and not cam.prompts
+
+
+@pytest.mark.parametrize("arg, wrong", [("--expect-mac", AP), ("--from-ssid", "Wrong network")])
+def test_noninteractive_rejects_mismatch(cam, arg, wrong):
+    cmd = LIVE.copy()
+    cmd[cmd.index(arg) + 1] = wrong
+    assert cli.main(cmd) == 2
+    assert not cam.joins and len(cam.prompts) == 1
 
 
 @pytest.mark.parametrize("typed", ["", "02:00:00:00:00:11", CAM])

@@ -223,7 +223,10 @@ async def execute(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        return asyncio.run(execute(args))
+        # Keep Ctrl-C immediate during blocking prompts and camera calls.
+        # asyncio.run() can defer cancellation until after the join.
+        with asyncio.Runner() as runner:
+            return runner.get_loop().run_until_complete(execute(args))
     except (KeyboardInterrupt, EOFError):
         print("Interrupted. Check status before retrying a live switch.", file=sys.stderr)
         return 130
