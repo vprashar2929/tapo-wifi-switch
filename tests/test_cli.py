@@ -15,7 +15,7 @@ TARGET = "Garden: east"
 ADMIN = "synthetic-admin-password"
 WIFI = "synthetic-wifi-password"
 SWITCH = ["switch", IP, "--ssid", TARGET]
-LIVE = [*SWITCH, "--apply", "--yes", "--expect-mac", CAM, "--from-ssid", SOURCE, "--bssid", AP]
+LIVE = [*SWITCH, "--apply", "--bssid", AP]
 
 
 class Fake:
@@ -76,6 +76,8 @@ def cam(public_key, monkeypatch):
 
     monkeypatch.setattr(camera._LocalTransport, "send", send)
     monkeypatch.setattr(cli.getpass, "getpass", prompt)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda _: CAM)
     return fake
 
 
@@ -85,7 +87,7 @@ def test_preview_and_read_commands(cam, command, capsys):
     assert len(cam.prompts) == 1
     assert not cam.joins
     out = capsys.readouterr().out
-    assert SOURCE in out and CAM in out
+    assert SOURCE in out and CAM in out and "decodes" not in out
     if command == SWITCH:
         assert "Dry run passed" in out
 
@@ -105,6 +107,8 @@ def test_lost_reply_verifies_without_resending(cam, capsys):
     assert WIFI not in json.dumps(cam.calls)
     output = capsys.readouterr()
     assert "Verified" in output.out
+    # Non-ASCII output would abort the switch on terminals that cannot print it.
+    assert output.out.isascii()
     for secret in (ADMIN, WIFI, "session-private", params["password"]):
         assert secret not in output.out + output.err
 
@@ -133,11 +137,13 @@ def test_c500_empty_scan(cam, monkeypatch, capsys):
     assert "coverage is unknown" in capsys.readouterr().out
 
 
-def test_encoded_source_and_readback(cam, capsys):
+def test_encoded_ssid_is_decoded_and_verified(cam, capsys):
     cam.network = base64.b64encode(SOURCE.encode()).decode()
     cam.after = base64.b64encode(TARGET.encode()).decode()
     assert cli.main(LIVE) == 0
-    assert len(cam.joins) == 1 and "Verified" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert len(cam.joins) == 1 and "Verified" in out
+    assert f"(decodes to {SOURCE!r})" in out
 
 
 @pytest.mark.parametrize("reported", [TARGET, base64.b64encode(TARGET.encode()).decode()])
@@ -190,29 +196,24 @@ def test_change_during_confirmation_stops_join(cam, monkeypatch, change):
     assert not cam.joins
 
 
-@pytest.mark.parametrize("arg", ["--expect-mac", "--from-ssid", "--bssid"])
-def test_noninteractive_needs_all_guards(cam, arg):
-    cmd = LIVE.copy()
-    idx = cmd.index(arg)
-    del cmd[idx : idx + 2]
-    assert cli.main(cmd) == 2
-    assert not cam.calls and not cam.prompts
-
-
-@pytest.mark.parametrize("arg, wrong", [("--expect-mac", AP), ("--from-ssid", "Wrong network")])
-def test_noninteractive_rejects_mismatch(cam, arg, wrong):
-    cmd = LIVE.copy()
-    cmd[cmd.index(arg) + 1] = wrong
-    assert cli.main(cmd) == 2
+def test_expect_mac_rejects_another_camera(cam):
+    assert cli.main([*LIVE, "--expect-mac", AP]) == 2
     assert not cam.joins and len(cam.prompts) == 1
 
 
-@pytest.mark.parametrize("typed", ["", "02:00:00:00:00:11", CAM])
-def test_interactive_confirmation(cam, typed, monkeypatch):
-    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+def test_live_switch_needs_a_terminal(cam, monkeypatch):
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    assert cli.main(LIVE) == 2
+    assert not cam.joins
+
+
+@pytest.mark.parametrize("typed", ["", "no", "02:00:00:00:00:11", CAM, CAM.replace(":", "-")])
+def test_interactive_confirmation(cam, typed, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda _: typed)
-    assert cli.main([*SWITCH, "--apply"]) == (0 if typed == CAM else 2)
-    assert len(cam.joins) == int(typed == CAM)
+    confirmed = typed.replace("-", ":") == CAM
+    assert cli.main([*SWITCH, "--apply"]) == (0 if confirmed else 2)
+    assert len(cam.joins) == int(confirmed)
+    assert confirmed or "Cancelled" in capsys.readouterr().err
 
 
 def test_ambiguous_name_needs_bssid(cam):
@@ -220,23 +221,3 @@ def test_ambiguous_name_needs_bssid(cam):
     assert cli.main(SWITCH) == 2
     assert cli.main(LIVE) == 0
     assert len(cam.joins) == 1
-
-
-def test_file_inputs(cam, tmp_path):
-    args = LIVE.copy()
-    for key, pw in (("camera", ADMIN), ("wifi", WIFI)):
-        file = tmp_path / key
-        file.write_text(pw + "\n")
-        file.chmod(0o600)
-        args.extend([f"--{key}-password-file", str(file)])
-    assert cli.main(args) == 0
-    assert not cam.prompts
-
-
-@pytest.mark.skipif(cli.os.name != "posix", reason="Unix file mode check")
-def test_reject_public_password_file(cam, tmp_path):
-    path = tmp_path / "insecure"
-    path.write_text(ADMIN)
-    path.chmod(0o644)
-    assert cli.main([*SWITCH, "--camera-password-file", str(path)]) == 2
-    assert not cam.calls

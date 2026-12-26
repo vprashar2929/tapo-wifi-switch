@@ -31,9 +31,6 @@ dev = ["pytest>=8", "ruff>=0.11"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/tapo_wifi"]
 
-[tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/README.md", "/LICENSE", "/pyproject.toml", "/SECURITY.md"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
