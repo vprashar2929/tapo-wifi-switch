@@ -29,6 +29,7 @@ class Fake:
         self.calls = []
         self.prompts = []
         self.lost_reply = False
+        self.scan_error = 0
         self.rejection = 0
         self.after = TARGET
         self.after_mac = CAM
@@ -50,6 +51,8 @@ class Fake:
                 reply = {"result": {"ssid": self.network, "link_type": "wifi"}}
             return {"error_code": 0, "result": {"responses": [reply]}}
         if method == "scanApList":
+            if self.scan_error:
+                return {"error_code": self.scan_error}
             scan = {"ap_list": self.rows, "public_key": self.key}
             return {"error_code": 0, "result": {"onboarding": {"scan": scan}}}
         assert method == "connectAp"
@@ -90,6 +93,23 @@ def test_preview_and_read_commands(cam, command, capsys):
     assert SOURCE in out and CAM in out and "decodes" not in out
     if command == SWITCH:
         assert "Dry run passed" in out
+    if command[0] == "scan":
+        assert "encryption check" in out
+
+
+@pytest.mark.parametrize("command", [["scan", IP], LIVE])
+@pytest.mark.parametrize("error, code", [(-40105, 3), (0, 2)])
+def test_adapter_cannot_replace_setup_key(cam, command, error, code, monkeypatch, capsys):
+    cam.scan_error = error
+    cam.rows = []
+    cam.key = ""
+    monkeypatch.setattr(wifi.subprocess, "run", lambda *_a, **_kw: pytest.fail("adapter scan"))
+    assert cli.main([*command, "--interface", "wlan0"]) == code
+    out = capsys.readouterr()
+    assert "setup key" in out.err and "--interface" in out.err
+    if error:
+        assert "unsupported" in out.err and "scanApList" in out.err and "-40105" in out.err
+    assert not cam.joins and len(cam.prompts) == 1
 
 
 def test_lost_reply_verifies_without_resending(cam, capsys):
@@ -154,11 +174,13 @@ def test_already_there_is_idempotent(cam, reported, capsys):
     assert not cam.joins and len(cam.prompts) == 1
 
 
-def test_explicit_rejection_no_retry(cam, capsys):
-    cam.rejection = -40209
+@pytest.mark.parametrize("error", [-40209, -40105])
+def test_explicit_rejection_no_retry(cam, capsys, error):
+    cam.rejection = error
     assert cli.main(LIVE) == 3
     result = capsys.readouterr()
-    assert len(cam.joins) == 1 and "-40209" in result.err
+    assert len(cam.joins) == 1 and str(error) in result.err and "connectAp" in result.err
+    assert ("unsupported" in result.err) == (error == -40105)
     assert ADMIN not in result.err
 
 

@@ -10,7 +10,15 @@ import warnings
 from importlib.metadata import version
 
 from .camera import Camera, Rejected, Status, Unavailable
-from .wifi import Problem, choose, join_payload, local_networks, mac, validate_ssid
+from .wifi import (
+    Problem,
+    choose,
+    encrypt_password,
+    join_payload,
+    local_networks,
+    mac,
+    validate_ssid,
+)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -23,7 +31,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("status", "Show camera identity and current SSID"),
-        ("scan", "List access points visible to the camera"),
+        ("scan", "List access points and check the camera's Wi-Fi setup key"),
         ("switch", "Preview a Wi-Fi change, or submit it with --apply"),
     ):
         cmd = commands.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
@@ -128,27 +136,33 @@ async def execute(args) -> int:
         print(current.describe())
         if args.command == "status":
             return 0
-        if args.command == "scan":
-            networks = (await camera.scan()).networks
-            if not networks and args.interface:
-                networks = local_networks(args.interface)
-            for ap in networks:
-                print(ap.describe())
-            if not networks:
-                print("No networks returned. On Linux, try --interface with a Wi-Fi adapter.")
-            return 0
-
-        if current.matches_ssid(args.ssid):
+        if args.command == "switch" and current.matches_ssid(args.ssid):
             print("Already on the requested SSID. No change sent.")
             return 0
 
         scan = await camera.scan()
+        if args.command == "scan":
+            for ap in scan.networks:
+                print(ap.describe())
+
+        # An adapter can supply missing radio details, but only the camera can supply the key.
+        encrypt_password(scan.public_key, b"preview-only")
+        if args.command == "scan":
+            print("Camera setup key passed an offline encryption check.")
+            if not scan.networks and args.interface:
+                networks = local_networks(args.interface)
+                for ap in networks:
+                    print(ap.describe())
+                if not networks:
+                    print("The adapter found no compatible 2.4 GHz WPA2 networks.")
+            elif not scan.networks:
+                print("No networks returned. On Linux, try --interface with a Wi-Fi adapter.")
+            return 0
+
         target = choose(scan, args.ssid, args.bssid, args.interface)
         print(f"Target {target.describe()}")
         if target.local:
             print("Only the local adapter saw this radio. Camera coverage is unknown.")
-        # Exercise encryption without requesting the real Wi-Fi password in preview mode.
-        join_payload(target, scan.public_key, b"preview-only")
         if not args.apply:
             print("Dry run passed. No Wi-Fi password tested or change sent. Use --apply to switch.")
             return 0

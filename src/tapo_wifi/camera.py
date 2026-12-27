@@ -53,11 +53,16 @@ class _LocalTransport(pyTapo):
         return super()._request(method, url, **kwargs)
 
 
-def _result(response: dict) -> dict:
+def _result(response: dict, method: str) -> dict:
     if not isinstance(response, dict) or type(response.get("error_code")) is not int:
         raise Unavailable("The camera returned an unrecognized response.")
+    if response["error_code"] == -40105 and method in ("scanApList", "connectAp"):
+        message = f"Wi-Fi switching is unsupported on this firmware ({method} unavailable, -40105)."
+        if method == "scanApList":
+            message += " --interface cannot supply the setup key. No change sent."
+        raise Rejected(message)
     if response["error_code"] != 0:
-        raise Rejected(f"Camera returned error {response['error_code']}.")
+        raise Rejected(f"Camera returned error {response['error_code']} for {method}.")
     return response.get("result") or {}
 
 
@@ -113,7 +118,7 @@ class Camera:
             raise Unavailable(
                 "Cannot read a reply. Check the address and Tapo credentials."
             ) from exc
-        return _result(response)
+        return _result(response, body["method"])
 
     async def _read(self, method: str, params: dict) -> dict:
         query = {"method": method, "params": params}
@@ -126,7 +131,7 @@ class Camera:
         # Keep explicit acknowledgement mandatory for the outer request and joins.
         if isinstance(response, dict) and "error_code" not in response and "result" in response:
             return response["result"]
-        return _result(response)
+        return _result(response, method)
 
     async def status(self) -> Status:
         device = await self._read("getDeviceInfo", {"device_info": {"name": ["basic_info"]}})

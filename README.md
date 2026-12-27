@@ -2,7 +2,7 @@
 
 Move a Tapo camera to another Wi-Fi network from your computer, without a factory reset. The camera stays in your Tapo account.
 
-**Experimental.** Earlier scripts moved both cameras listed below, but this CLI's live switch has only been tested on simulated cameras. A failed switch can leave a camera offline, so keep the old network running and make sure you can get to the camera. If the Tapo app offers [Switch Wi-Fi](https://www.tp-link.com/us/support/faq/5247/) for your model, use that instead.
+**Experimental.** Earlier scripts moved a C100 V4 and a C500 V1. The packaged CLI's live switch has only been tested on simulated cameras. A failed switch can leave a camera offline, so keep the old network running and make sure you can get to the camera. If the Tapo app offers [Switch Wi-Fi](https://www.tp-link.com/us/support/faq/5247/) for your model, use that instead.
 
 [python-kasa](https://github.com/python-kasa/python-kasa) has a similar `kasa wifi join` command. Use this tool if you need to pick a specific access point, confirm that the camera moved, or switch a camera whose own Wi-Fi scan comes back empty.
 
@@ -36,7 +36,7 @@ You confirm by typing the camera's MAC address, then enter the Wi-Fi password. T
 
 ## Cameras with an empty scan
 
-The tested C500 returned no networks from its own scan. On Linux with NetworkManager, the tool can read the access point's details from a nearby Wi-Fi adapter instead. Find the adapter's name with `nmcli device status`.
+If the camera supplies a usable setup key but finds no networks, the tool can read the access point's details from a nearby Linux Wi-Fi adapter with NetworkManager. Find the adapter's name with `nmcli device status`.
 
 ```sh
 tapo-wifi scan 192.0.2.10 --interface wlan0
@@ -47,10 +47,21 @@ The adapter only scans and never joins the network. It may see access points the
 
 ## Compatibility
 
-| Camera | Hardware | Firmware | Tested with this CLI |
+Run `tapo-wifi scan CAMERA_IP` to check your camera. It lists networks and tests password encryption locally with dummy data. A missing or unusable key stops the check with exit code 2, even if networks are visible. A pass means you can try a dry run. Only a verified switch confirms that the camera joined.
+
+| Camera | Hardware | Tested firmware | Wi-Fi switching |
 | --- | --- | --- | --- |
-| Tapo C100 | V4 | 1.9.1 | `status`, `scan` |
-| Tapo C500 | V1 | 1.3.7 | `status`, `scan --interface` |
+| C100 | V2 | 1.3.17 Build 260112 | **Unsupported** (`-40105`) |
+| C100 | V4 | 1.9.1 | Camera scan and key |
+| C110 | V2 | 1.5.4 | Camera scan and key |
+| C200 | V1 | 1.3.17 Build 260112 | **Unsupported** (`-40105`) |
+| C210 | V3 | 1.4.1 | Camera scan and key |
+| C230 | V1 | 1.9.1 | Camera key, Linux adapter scan |
+| C310 | V1 | 1.3.16 Build 240909 | **Unsupported** (`-40105`) |
+| C500 | V1 | 1.3.7 | Camera key, Linux adapter scan |
+| C530WS | V2 | 1.4.1 | Camera scan and key |
+
+The three **unsupported** builds rejected both `scanApList` and `connectAp` with `-40105` in separate tests. You can still use `status`. If the initial scan returns this error, the CLI exits with code 3 before asking for the Wi-Fi password or sending a join. `--interface` cannot supply the missing setup key. After a firmware update, run `tapo-wifi scan CAMERA_IP` again.
 
 The new network must be 2.4 GHz, WPA2-Personal and not hidden, with a password of 8 to 63 printable ASCII characters.
 
