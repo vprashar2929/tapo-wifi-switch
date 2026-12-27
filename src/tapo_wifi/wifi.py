@@ -145,9 +145,13 @@ def choose(scan: Scan, ssid: str, bssid: str | None, interface: str | None) -> A
     return ap
 
 
-def encrypt_password(public_key: str, password: bytes) -> str:
+def validate_passphrase(password: bytes) -> None:
     if not re.fullmatch(rb"[ -~]{8,63}", password):
         raise Problem("Expected a WPA2 passphrase of 8 to 63 printable ASCII characters.")
+
+
+def encrypt_password(public_key: str, password: bytes) -> str:
+    validate_passphrase(password)
     try:
         encoded = public_key.strip().encode("ascii")
         if encoded.startswith(b"-----BEGIN"):
