@@ -37,7 +37,7 @@ class _LocalTransport(pyTapo):
     async def authenticate(self, retry=False):
         result = await super().authenticate(retry)
         # PyTapo skips command encryption if login returned only a session token.
-        if self.seq is None:
+        if self.seq is None or self.isSecureConnectionCached is not True:
             raise Problem("Camera login did not establish an encrypted session.")
         return result
 
@@ -53,11 +53,16 @@ class _LocalTransport(pyTapo):
         return super()._request(method, url, **kwargs)
 
 
-def _result(response: dict) -> dict:
+def _result(response: dict, method: str) -> dict:
     if not isinstance(response, dict) or type(response.get("error_code")) is not int:
         raise Unavailable("The camera returned an unrecognized response.")
+    if response["error_code"] == -40105 and method in ("scanApList", "connectAp"):
+        message = f"Scan-based switching is unsupported ({method} unavailable, -40105)."
+        if method == "scanApList":
+            message += " --interface cannot supply the setup key. No change sent."
+        raise Rejected(message)
     if response["error_code"] != 0:
-        raise Rejected(f"Camera returned error {response['error_code']}.")
+        raise Rejected(f"Camera returned error {response['error_code']} for {method}.")
     return response.get("result") or {}
 
 
@@ -99,10 +104,10 @@ class Camera:
     async def __aexit__(self, *_):
         await self.transport.close()
 
-    async def _call(self, body: dict) -> dict:
+    async def _call(self, body: dict, *, write: bool = False) -> dict:
         try:
             # Reads can renew an expired session. Never replay a join.
-            retry = MAX_LOGIN_RETRIES if body["method"] == "connectAp" else 0
+            retry = MAX_LOGIN_RETRIES if write else 0
             response = await self.transport.send(body, retry=retry)
         except Problem:
             raise
@@ -113,7 +118,7 @@ class Camera:
             raise Unavailable(
                 "Cannot read a reply. Check the address and Tapo credentials."
             ) from exc
-        return _result(response)
+        return _result(response, body["method"])
 
     async def _read(self, method: str, params: dict) -> dict:
         query = {"method": method, "params": params}
@@ -126,7 +131,7 @@ class Camera:
         # Keep explicit acknowledgement mandatory for the outer request and joins.
         if isinstance(response, dict) and "error_code" not in response and "result" in response:
             return response["result"]
-        return _result(response)
+        return _result(response, method)
 
     async def status(self) -> Status:
         device = await self._read("getDeviceInfo", {"device_info": {"name": ["basic_info"]}})
@@ -164,4 +169,11 @@ class Camera:
         return Scan.parse(await self._call(query))
 
     async def join(self, payload: dict) -> None:
-        await self._call(self._standalone("connectAp", payload))
+        await self._call(self._standalone("connectAp", payload), write=True)
+
+    async def join_c310(self, ssid: str, password: bytes) -> None:
+        # This action uses the encrypted session without a separate onboarding key.
+        fields = {"ssid": ssid, "pwd": password.decode("ascii")}
+        await self._call(
+            {"method": "do", "wlan": {"change_sta_connect_config": fields}}, write=True
+        )

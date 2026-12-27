@@ -10,7 +10,22 @@ import warnings
 from importlib.metadata import version
 
 from .camera import Camera, Rejected, Status, Unavailable
-from .wifi import Problem, choose, join_payload, local_networks, mac, validate_ssid
+from .wifi import (
+    Problem,
+    choose,
+    encrypt_password,
+    join_payload,
+    local_networks,
+    mac,
+    validate_passphrase,
+    validate_ssid,
+)
+
+C310_BUILD = ("C310", "1.0", "1.3.16 Build 240909 Rel.39242n(4555)")
+UNSUPPORTED_BUILDS = {
+    ("C100", "2.0", "1.3.17 Build 260112 Rel.58277n(4555)"),
+    ("C200", "1.0", "1.3.17 Build 260112 Rel.54862n(4555)"),
+}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -23,7 +38,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("status", "Show camera identity and current SSID"),
-        ("scan", "List access points visible to the camera"),
+        ("scan", "List access points and check the camera's Wi-Fi setup key"),
         ("switch", "Preview a Wi-Fi change, or submit it with --apply"),
     ):
         cmd = commands.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
@@ -41,6 +56,12 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument(
                 "--bssid",
                 help="Target access point MAC, required for local scans or duplicate names",
+            )
+            cmd.add_argument(
+                "--experimental-c310",
+                action="store_true",
+                help=f"C310 V1 {C310_BUILD[2]} only. Skip scanning. "
+                "A move to a different SSID is unverified.",
             )
             cmd.add_argument("--apply", action="store_true", help="Submit one live network change")
             cmd.add_argument(
@@ -61,6 +82,8 @@ def validate(args):
     if args.command != "switch":
         return
     validate_ssid(args.ssid)
+    if args.experimental_c310 and (args.interface is not None or args.bssid is not None):
+        raise Problem("--experimental-c310 cannot be combined with --interface or --bssid.")
     if args.bssid is not None:
         args.bssid = mac(args.bssid)
     if not 1 <= args.wait <= 600:
@@ -118,6 +141,22 @@ async def verify(args, password: str, before: Status) -> int:
     return 4
 
 
+async def show_scan(camera: Camera, interface: str | None) -> None:
+    scan = await camera.scan()
+    for ap in scan.networks:
+        print(ap.describe())
+    encrypt_password(scan.public_key, b"preview-only")
+    print("Camera setup key passed an offline encryption check.")
+    if not scan.networks and interface:
+        networks = local_networks(interface)
+        for ap in networks:
+            print(ap.describe())
+        if not networks:
+            print("The adapter found no compatible 2.4 GHz WPA2 networks.")
+    elif not scan.networks:
+        print("No networks returned. On Linux, try --interface with a Wi-Fi adapter.")
+
+
 async def execute(args) -> int:
     validate(args)
     password = secret("Camera admin password")
@@ -128,44 +167,60 @@ async def execute(args) -> int:
         print(current.describe())
         if args.command == "status":
             return 0
+        build = (current.model, current.hardware, current.firmware)
         if args.command == "scan":
-            networks = (await camera.scan()).networks
-            if not networks and args.interface:
-                networks = local_networks(args.interface)
-            for ap in networks:
-                print(ap.describe())
-            if not networks:
-                print("No networks returned. On Linux, try --interface with a Wi-Fi adapter.")
+            if build == C310_BUILD:
+                print("This C310 build rejects scans. See switch --help for --experimental-c310.")
+            await show_scan(camera, args.interface)
             return 0
-
         if current.matches_ssid(args.ssid):
             print("Already on the requested SSID. No change sent.")
             return 0
 
-        scan = await camera.scan()
-        target = choose(scan, args.ssid, args.bssid, args.interface)
-        print(f"Target {target.describe()}")
-        if target.local:
-            print("Only the local adapter saw this radio. Camera coverage is unknown.")
-        # Exercise encryption without requesting the real Wi-Fi password in preview mode.
-        join_payload(target, scan.public_key, b"preview-only")
+        if build in UNSUPPORTED_BUILDS:
+            raise Rejected(
+                "Wi-Fi switching is unsupported on this build. Both onboarding (-40105) "
+                "and the C310 action (-40106) were rejected in testing. No change sent."
+            )
+        if args.experimental_c310:
+            if build != C310_BUILD:
+                raise Problem(f"--experimental-c310 requires C310 V1 {C310_BUILD[2]}.")
+            print(f"Experimental C310 switch to {args.ssid!r}. Only the existing SSID was tested.")
+            print("No scan. Verify 2.4 GHz WPA2 coverage. The camera may save a bad password.")
+        else:
+            if build == C310_BUILD:
+                raise Rejected(
+                    "This C310 build rejects scans. Preview with --experimental-c310 first."
+                )
+            scan = await camera.scan()
+            encrypt_password(scan.public_key, b"preview-only")
+            target = choose(scan, args.ssid, args.bssid, args.interface)
+            print(f"Target {target.describe()}")
+            if target.local:
+                print("Only the local adapter saw this radio. Camera coverage is unknown.")
         if not args.apply:
             print("Dry run passed. No Wi-Fi password tested or change sent. Use --apply to switch.")
             return 0
 
         confirm(current)
         wifi = secret("Wi-Fi password").encode()
-        # Pin the previewed radio, even when it was the only match before confirmation.
-        fresh = await camera.scan()
-        checked = choose(fresh, args.ssid, target.bssid, args.interface)
-        if checked.local != target.local:
-            raise Problem("Scan source changed. Preview the switch again.")
-        payload = join_payload(checked, fresh.public_key, wifi)
+        if args.experimental_c310:
+            validate_passphrase(wifi)
+        else:
+            # Pin the previewed radio, even when it was the only match before confirmation.
+            fresh = await camera.scan()
+            checked = choose(fresh, args.ssid, target.bssid, args.interface)
+            if checked.local != target.local:
+                raise Problem("Scan source changed. Preview the switch again.")
+            payload = join_payload(checked, fresh.public_key, wifi)
         if await camera.status() != current:
             raise Problem("Camera identity or network changed during confirmation.")
         print("Submitting one Wi-Fi change...", flush=True)
         try:
-            await camera.join(payload)
+            if args.experimental_c310:
+                await camera.join_c310(args.ssid, wifi)
+            else:
+                await camera.join(payload)
         except Unavailable:
             print("No reliable reply. Checking the camera without resending.")
         else:

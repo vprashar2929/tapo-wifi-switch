@@ -16,6 +16,8 @@ ADMIN = "synthetic-admin-password"
 WIFI = "synthetic-wifi-password"
 SWITCH = ["switch", IP, "--ssid", TARGET]
 LIVE = [*SWITCH, "--apply", "--bssid", AP]
+C310 = [*SWITCH, "--experimental-c310"]
+C310_FW = "1.3.16 Build 240909 Rel.39242n(4555)"
 
 
 class Fake:
@@ -29,18 +31,19 @@ class Fake:
         self.calls = []
         self.prompts = []
         self.lost_reply = False
+        self.scan_error = 0
         self.rejection = 0
         self.after = TARGET
         self.after_mac = CAM
 
     @property
     def joins(self):
-        return [r for r in self.calls if r["method"] == "connectAp"]
+        return [r for r in self.calls if r["method"] in ("connectAp", "do")]
 
     async def send(self, body, retry):
         self.calls.append(body)
         method = body["method"]
-        assert retry == (camera.MAX_LOGIN_RETRIES if method == "connectAp" else 0)
+        assert retry == (camera.MAX_LOGIN_RETRIES if method in ("connectAp", "do") else 0)
         if method == "multipleRequest":
             (query,) = body["params"]["requests"]
             if query["method"] == "getDeviceInfo":
@@ -50,9 +53,11 @@ class Fake:
                 reply = {"result": {"ssid": self.network, "link_type": "wifi"}}
             return {"error_code": 0, "result": {"responses": [reply]}}
         if method == "scanApList":
+            if self.scan_error:
+                return {"error_code": self.scan_error}
             scan = {"ap_list": self.rows, "public_key": self.key}
             return {"error_code": 0, "result": {"onboarding": {"scan": scan}}}
-        assert method == "connectAp"
+        assert method in ("connectAp", "do")
         if self.rejection:
             return {"error_code": self.rejection, "detail": ADMIN}
         self.network = self.after
@@ -90,6 +95,23 @@ def test_preview_and_read_commands(cam, command, capsys):
     assert SOURCE in out and CAM in out and "decodes" not in out
     if command == SWITCH:
         assert "Dry run passed" in out
+    if command[0] == "scan":
+        assert "encryption check" in out
+
+
+@pytest.mark.parametrize("command", [["scan", IP], LIVE])
+@pytest.mark.parametrize("error, code", [(-40105, 3), (0, 2)])
+def test_adapter_cannot_replace_setup_key(cam, command, error, code, monkeypatch, capsys):
+    cam.scan_error = error
+    cam.rows = []
+    cam.key = ""
+    monkeypatch.setattr(wifi.subprocess, "run", lambda *_a, **_kw: pytest.fail("adapter scan"))
+    assert cli.main([*command, "--interface", "wlan0"]) == code
+    out = capsys.readouterr()
+    assert "setup key" in out.err and "--interface" in out.err
+    if error:
+        assert "unsupported" in out.err and "scanApList" in out.err and "-40105" in out.err
+    assert not cam.joins and len(cam.prompts) == 1
 
 
 def test_lost_reply_verifies_without_resending(cam, capsys):
@@ -154,11 +176,13 @@ def test_already_there_is_idempotent(cam, reported, capsys):
     assert not cam.joins and len(cam.prompts) == 1
 
 
-def test_explicit_rejection_no_retry(cam, capsys):
-    cam.rejection = -40209
+@pytest.mark.parametrize("error", [-40209, -40105])
+def test_explicit_rejection_no_retry(cam, capsys, error):
+    cam.rejection = error
     assert cli.main(LIVE) == 3
     result = capsys.readouterr()
-    assert len(cam.joins) == 1 and "-40209" in result.err
+    assert len(cam.joins) == 1 and str(error) in result.err and "connectAp" in result.err
+    assert ("unsupported" in result.err) == (error == -40105)
     assert ADMIN not in result.err
 
 
@@ -221,3 +245,39 @@ def test_ambiguous_name_needs_bssid(cam):
     assert cli.main(SWITCH) == 2
     assert cli.main(LIVE) == 0
     assert len(cam.joins) == 1
+
+
+def test_c310_requires_opt_in_and_verifies_without_scan_or_retry(cam, capsys):
+    cam.info.update(device_model="C310", hw_version="1.0", sw_version=C310_FW)
+    assert cli.main([*SWITCH, "--apply"]) == 3
+    assert cli.main(C310) == 0
+    assert len(cam.prompts) == 2 and not cam.joins
+
+    cam.lost_reply = True
+    assert cli.main([*C310, "--apply"]) == 0
+    assert cam.joins == [
+        {"method": "do", "wlan": {"change_sta_connect_config": {"ssid": TARGET, "pwd": WIFI}}}
+    ]
+    assert all(call["method"] != "scanApList" for call in cam.calls)
+    output = capsys.readouterr()
+    assert "Verified" in output.out and "Experimental" in output.out
+    assert WIFI not in output.out + output.err
+
+
+@pytest.mark.parametrize(
+    "model, hw, fw, code",
+    [
+        ("C100", "2.0", "1.3.17 Build 260112 Rel.58277n(4555)", 3),
+        ("C200", "1.0", "1.3.17 Build 260112 Rel.54862n(4555)", 3),
+        ("C310", "2.0", C310_FW, 2),
+        ("C310", "1.0", "1.3.16 Build 240909 Rel.39243n(4555)", 2),
+        ("C300", "1.0", C310_FW, 2),
+    ],
+)
+def test_switch_build_limits(cam, model, hw, fw, code):
+    cam.info.update(device_model=model, hw_version=hw, sw_version=fw)
+    if code == 3:
+        assert cli.main(LIVE) == 3
+    assert cli.main([*C310, "--apply"]) == code
+    assert all("Wi-Fi" not in label for label in cam.prompts)
+    assert all(call["method"] == "multipleRequest" for call in cam.calls)

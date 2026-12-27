@@ -84,13 +84,13 @@ def test_expired_session_retries_read(logged_in, monkeypatch):
     assert asyncio.run(logged_in.scan()).networks == ()
 
 
-@pytest.mark.parametrize("outcome", ["reset", "invalid-json", "expired"])
+@pytest.mark.parametrize("outcome", ["reset", "invalid-json", "expired", "c310-reset"])
 def test_pytapo_cannot_replay_join(logged_in, monkeypatch, outcome):
     sent = []
 
     def http(self, method, url, **kwargs):
         sent.append((self, url, kwargs))
-        if outcome == "reset":
+        if outcome in ("reset", "c310-reset"):
             raise requests.ConnectionError(ConnectionResetError(104, "Connection reset by peer"))
         reply = response({"error_code": -40401})
         if outcome == "invalid-json":
@@ -100,9 +100,13 @@ def test_pytapo_cannot_replay_join(logged_in, monkeypatch, outcome):
     monkeypatch.setattr(requests.Session, "request", http)
     params = {"onboarding": {"connect": {"ssid": "Garden"}}}
     with pytest.raises(Rejected if outcome == "expired" else Unavailable):
-        asyncio.run(logged_in.join(params))
+        if outcome == "c310-reset":
+            asyncio.run(logged_in.join_c310("Garden", b"fixture-wifi"))
+        else:
+            asyncio.run(logged_in.join(params))
     ((session, url, request),) = sent
     assert json.loads(request["data"])["method"] == "securePassthrough"
+    assert "fixture-wifi" not in request["data"]
     assert session.trust_env is False
     assert request["allow_redirects"] is False
     assert session.get_adapter(url).max_retries.total == 0

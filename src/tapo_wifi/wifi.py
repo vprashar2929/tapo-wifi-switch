@@ -145,10 +145,13 @@ def choose(scan: Scan, ssid: str, bssid: str | None, interface: str | None) -> A
     return ap
 
 
-def join_payload(ap: AccessPoint, public_key: str, password: bytes) -> dict:
-    """Build a single authenticated camera's onboarding.connect payload."""
+def validate_passphrase(password: bytes) -> None:
     if not re.fullmatch(rb"[ -~]{8,63}", password):
         raise Problem("Expected a WPA2 passphrase of 8 to 63 printable ASCII characters.")
+
+
+def encrypt_password(public_key: str, password: bytes) -> str:
+    validate_passphrase(password)
     try:
         encoded = public_key.strip().encode("ascii")
         if encoded.startswith(b"-----BEGIN"):
@@ -157,9 +160,16 @@ def join_payload(ap: AccessPoint, public_key: str, password: bytes) -> dict:
             key = serialization.load_der_public_key(base64.b64decode(encoded, validate=True))
         if not isinstance(key, rsa.RSAPublicKey):
             raise ValueError
-        encrypted = key.encrypt(password, padding.PKCS1v15())
+        return base64.b64encode(key.encrypt(password, padding.PKCS1v15())).decode("ascii")
     except (AttributeError, ValueError, TypeError, binascii.Error, UnsupportedAlgorithm) as exc:
-        raise Problem("The camera did not provide a usable Wi-Fi setup key.") from exc
+        raise Problem(
+            "The camera did not provide a usable Wi-Fi setup key. "
+            "--interface cannot supply it. No change sent."
+        ) from exc
+
+
+def join_payload(ap: AccessPoint, public_key: str, password: bytes) -> dict:
+    """Build a single authenticated camera's onboarding.connect payload."""
     return {
         "onboarding": {
             "connect": {
@@ -169,7 +179,7 @@ def join_payload(ap: AccessPoint, public_key: str, password: bytes) -> dict:
                 "encryption": ap.encryption,
                 "rssi": ap.rssi,
                 "unique_key": 1,
-                "password": base64.b64encode(encrypted).decode("ascii"),
+                "password": encrypt_password(public_key, password),
             }
         }
     }
