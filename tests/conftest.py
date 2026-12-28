@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+import time
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -17,15 +18,20 @@ def offline(monkeypatch):
         pass
 
     monkeypatch.setattr(asyncio, "sleep", skip_delay)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
 
 
 @pytest.fixture(scope="session")
-def public_key():
+def private_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture(scope="session")
+def public_key(private_key):
     return (
-        rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        .public_key()
+        private_key.public_key()
         .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
         .decode()
     )

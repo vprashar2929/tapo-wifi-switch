@@ -5,7 +5,7 @@ import binascii
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
@@ -39,13 +39,14 @@ class AccessPoint:
     bssid: str
     auth: int
     encryption: int
-    rssi: int
+    rssi: int = field(compare=False)
     local: bool = False
     camera_bssid: str | None = None
 
     @property
     def supported(self) -> bool:
-        return (self.auth, self.encryption) == (4, 3)
+        # The codes for ordinary password-protected networks in python-kasa's recorded scans.
+        return self.auth in (3, 4) and self.encryption in (2, 3)
 
     def describe(self) -> str:
         security = "WPA2-PSK" if self.supported else "unsupported security"
@@ -141,17 +142,13 @@ def choose(scan: Scan, ssid: str, bssid: str | None, interface: str | None) -> A
         raise Problem("Ambiguous access point. Run scan and supply one exact --bssid.")
     ap = candidates[0]
     if not ap.supported:
-        raise Problem("Only WPA2-Personal with camera auth 4 and encryption 3 is supported.")
+        raise Problem("Only WPA2-Personal networks are supported.")
     return ap
 
 
-def validate_passphrase(password: bytes) -> None:
+def encrypt_password(public_key: str, password: bytes) -> str:
     if not re.fullmatch(rb"[ -~]{8,63}", password):
         raise Problem("Expected a WPA2 passphrase of 8 to 63 printable ASCII characters.")
-
-
-def encrypt_password(public_key: str, password: bytes) -> str:
-    validate_passphrase(password)
     try:
         encoded = public_key.strip().encode("ascii")
         if encoded.startswith(b"-----BEGIN"):
@@ -163,8 +160,8 @@ def encrypt_password(public_key: str, password: bytes) -> str:
         return base64.b64encode(key.encrypt(password, padding.PKCS1v15())).decode("ascii")
     except (AttributeError, ValueError, TypeError, binascii.Error, UnsupportedAlgorithm) as exc:
         raise Problem(
-            "The camera did not provide a usable Wi-Fi setup key. "
-            "--interface cannot supply it. No change sent."
+            "The camera did not provide a usable Wi-Fi setup key, so this tool cannot switch it. "
+            "Update its firmware and scan again, or try 'kasa wifi join' from python-kasa."
         ) from exc
 
 

@@ -15,11 +15,22 @@ from .wifi import Problem, Scan, mac
 
 
 class Rejected(Problem):
-    """The camera returned an explicit error code."""
+    """The camera refused a login or a request."""
+
+
+class LoginRefused(Rejected):
+    """Trying the same login again could lock the camera."""
 
 
 class Unavailable(Problem):
     """There was no reliable answer from the camera."""
+
+
+def _is_object(response: requests.Response) -> bool:
+    try:
+        return isinstance(response.json(), dict)
+    except (ValueError, requests.RequestException):
+        return False
 
 
 class _LocalTransport(pyTapo):
@@ -31,14 +42,30 @@ class _LocalTransport(pyTapo):
     def _isSecureConnection(self):
         # PyTapo's legacy fallback would send a reusable password hash.
         if not super()._isSecureConnection():
-            raise Problem("Unsupported camera login. Check the IP and encrypted login support.")
+            raise LoginRefused(
+                "The camera did not offer the encrypted login this tool needs. Check the IP and "
+                "Third-Party Compatibility. If wrong passwords locked it, wait before trying again."
+            )
         return True
+
+    def _refreshStok(self, loginRetryCount=0):
+        try:
+            return super()._refreshStok(loginRetryCount)
+        except (Problem, OSError, ValueError):
+            raise
+        except Exception as exc:
+            # A lost reply is an OSError and a damaged one a ValueError. In every other case the
+            # camera answered without starting a session.
+            raise LoginRefused(
+                "Camera login refused. Check the password. "
+                "If wrong passwords locked the camera, wait before trying again."
+            ) from exc
 
     async def authenticate(self, retry=False):
         result = await super().authenticate(retry)
-        # PyTapo skips command encryption if login returned only a session token.
-        if self.seq is None or self.isSecureConnectionCached is not True:
-            raise Problem("Camera login did not establish an encrypted session.")
+        # Without seq PyTapo skips encryption. Without stok it logs in before every request.
+        if self.seq is None or not self.stok:
+            raise LoginRefused("Camera login did not establish an encrypted session.")
         return result
 
     def _request(self, method, url, **kwargs):
@@ -50,19 +77,31 @@ class _LocalTransport(pyTapo):
         kwargs.update(
             transientRetryCount=TRANSIENT_REQUEST_RETRIES, allow_redirects=False, timeout=(5, 20)
         )
-        return super()._request(method, url, **kwargs)
+        if self.isSecureConnectionCached and not self.stok:
+            # Get the HTTP status of a login reply even if the rest of it cannot be read.
+            kwargs["stream"] = True
+        response = super()._request(method, url, **kwargs)
+        if not self.stok and not _is_object(response):
+            # Once the camera has offered an encrypted login, an HTTP error is a refusal.
+            if self.isSecureConnectionCached and not response.ok:
+                raise Exception("HTTP error during login")
+            # PyTapo tries again after a ValueError, which suits a damaged reply.
+            raise ValueError("Damaged login reply")
+        return response
 
 
 def _result(response: dict, method: str) -> dict:
     if not isinstance(response, dict) or type(response.get("error_code")) is not int:
         raise Unavailable("The camera returned an unrecognized response.")
-    if response["error_code"] == -40105 and method in ("scanApList", "connectAp"):
-        message = f"Scan-based switching is unsupported ({method} unavailable, -40105)."
-        if method == "scanApList":
-            message += " --interface cannot supply the setup key. No change sent."
-        raise Rejected(message)
-    if response["error_code"] != 0:
-        raise Rejected(f"Camera returned error {response['error_code']} for {method}.")
+    code = response["error_code"]
+    if code == -40105:
+        raise Rejected(
+            f"The camera's firmware has no {method} command (-40105), so this tool cannot switch it."
+        )
+    if code == -40401:
+        raise Rejected("The camera ended this session (-40401). Another app may be using it.")
+    if code != 0:
+        raise Rejected(f"Camera returned error {code} for {method}.")
     return response.get("result") or {}
 
 
@@ -104,20 +143,16 @@ class Camera:
     async def __aexit__(self, *_):
         await self.transport.close()
 
-    async def _call(self, body: dict, *, write: bool = False) -> dict:
+    async def _call(self, body: dict, *, renew: bool = False) -> dict:
         try:
-            # Reads can renew an expired session. Never replay a join.
-            retry = MAX_LOGIN_RETRIES if write else 0
+            # PyTapo retries by logging in again, and another camera could answer that login.
+            retry = 0 if renew else MAX_LOGIN_RETRIES
             response = await self.transport.send(body, retry=retry)
         except Problem:
             raise
         except Exception as exc:
             # PyTapo exceptions can contain full requests and authentication data.
-            if str(exc).startswith(("Invalid authentication data", "Temporary Suspension")):
-                raise Rejected("Camera login refused. Check credentials before retrying.") from exc
-            raise Unavailable(
-                "Cannot read a reply. Check the address and Tapo credentials."
-            ) from exc
+            raise Unavailable("No reliable reply from the camera. Check its IP address.") from exc
         return _result(response, body["method"])
 
     async def _read(self, method: str, params: dict) -> dict:
@@ -138,7 +173,7 @@ class Camera:
         network = await self._read("getConnectionType", {"network": {"get_connection_type": {}}})
         try:
             info = device.get("device_info", {}).get("basic_info", device)
-            raw = network["ssid"]
+            raw = network.get("ssid")
             if (
                 not isinstance(raw, str)
                 or not raw
@@ -164,16 +199,13 @@ class Camera:
             "request_time_milis": round(time.time() * 1000),
         }
 
-    async def scan(self) -> Scan:
+    async def scan(self, expected: Status) -> Scan:
+        """Only a scan can log in again. The check after it and any join stay in its session."""
         query = self._standalone("scanApList", {"onboarding": {"scan": {}}})
-        return Scan.parse(await self._call(query))
+        scan = Scan.parse(await self._call(query, renew=True))
+        if await self.status() != expected:
+            raise Problem("Camera identity or network changed during the scan.")
+        return scan
 
     async def join(self, payload: dict) -> None:
-        await self._call(self._standalone("connectAp", payload), write=True)
-
-    async def join_c310(self, ssid: str, password: bytes) -> None:
-        # This action uses the encrypted session without a separate onboarding key.
-        fields = {"ssid": ssid, "pwd": password.decode("ascii")}
-        await self._call(
-            {"method": "do", "wlan": {"change_sta_connect_config": fields}}, write=True
-        )
+        await self._call(self._standalone("connectAp", payload))
