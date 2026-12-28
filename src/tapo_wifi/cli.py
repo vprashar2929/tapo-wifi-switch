@@ -9,7 +9,7 @@ import time
 import warnings
 from importlib.metadata import version
 
-from .camera import Camera, Rejected, Status, Unavailable
+from .camera import Camera, LoginRefused, Rejected, Status, Unavailable
 from .wifi import (
     Problem,
     choose,
@@ -17,15 +17,8 @@ from .wifi import (
     join_payload,
     local_networks,
     mac,
-    validate_passphrase,
     validate_ssid,
 )
-
-C310_BUILD = ("C310", "1.0", "1.3.16 Build 240909 Rel.39242n(4555)")
-UNSUPPORTED_BUILDS = {
-    ("C100", "2.0", "1.3.17 Build 260112 Rel.58277n(4555)"),
-    ("C200", "1.0", "1.3.17 Build 260112 Rel.54862n(4555)"),
-}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -57,19 +50,13 @@ def parser() -> argparse.ArgumentParser:
                 "--bssid",
                 help="Target access point MAC, required for local scans or duplicate names",
             )
-            cmd.add_argument(
-                "--experimental-c310",
-                action="store_true",
-                help=f"C310 V1 {C310_BUILD[2]} only. Skip scanning. "
-                "A move to a different SSID is unverified.",
-            )
             cmd.add_argument("--apply", action="store_true", help="Submit one live network change")
             cmd.add_argument(
                 "--wait",
                 type=int,
                 default=90,
                 metavar="SECONDS",
-                help="Time to wait for read-back after a join (default 90)",
+                help="How long to keep starting status checks after a switch (default 90)",
             )
     return root
 
@@ -82,8 +69,6 @@ def validate(args):
     if args.command != "switch":
         return
     validate_ssid(args.ssid)
-    if args.experimental_c310 and (args.interface is not None or args.bssid is not None):
-        raise Problem("--experimental-c310 cannot be combined with --interface or --bssid.")
     if args.bssid is not None:
         args.bssid = mac(args.bssid)
     if not 1 <= args.wait <= 600:
@@ -120,20 +105,20 @@ async def verify(args, password: str, before: Status) -> int:
         try:
             async with Camera(str(args.host), args.port, password) as camera:
                 after = await camera.status()
-        except Unavailable:
-            continue
+        except LoginRefused as exc:
+            last = f"Status check stopped. {exc}"
+            break
         except Problem as exc:
-            print(f"Status check stopped. {exc}", file=sys.stderr)
-            break
+            last = exc
+            continue
         if after.mac != before.mac or after.model != before.model:
-            print("The original IP now belongs to another device.", file=sys.stderr)
+            last = "The original IP now belongs to another device."
             break
-        last = after.describe_ssid()
         if after.matches_ssid(args.ssid):
             print(f"Verified {before.mac} on {args.ssid!r} at {args.host}.")
             return 0
-    if last is not None:
-        print(f"Last reported network {last}.", file=sys.stderr)
+        last = f"Last reported network {after.describe_ssid()}."
+    print(last, file=sys.stderr)
     print(
         f"Switch unverified. Check DHCP for {before.mac} and run status before trying again.",
         file=sys.stderr,
@@ -141,12 +126,12 @@ async def verify(args, password: str, before: Status) -> int:
     return 4
 
 
-async def show_scan(camera: Camera, interface: str | None) -> None:
-    scan = await camera.scan()
+async def show_scan(camera: Camera, current: Status, interface: str | None) -> None:
+    scan = await camera.scan(current)
     for ap in scan.networks:
         print(ap.describe())
     encrypt_password(scan.public_key, b"preview-only")
-    print("Camera setup key passed an offline encryption check.")
+    print("The camera's Wi-Fi setup key is usable.")
     if not scan.networks and interface:
         networks = local_networks(interface)
         for ap in networks:
@@ -167,64 +152,41 @@ async def execute(args) -> int:
         print(current.describe())
         if args.command == "status":
             return 0
-        build = (current.model, current.hardware, current.firmware)
         if args.command == "scan":
-            if build == C310_BUILD:
-                print("This C310 build rejects scans. See switch --help for --experimental-c310.")
-            await show_scan(camera, args.interface)
+            await show_scan(camera, current, args.interface)
             return 0
         if current.matches_ssid(args.ssid):
             print("Already on the requested SSID. No change sent.")
             return 0
 
-        if build in UNSUPPORTED_BUILDS:
-            raise Rejected(
-                "Wi-Fi switching is unsupported on this build. Both onboarding (-40105) "
-                "and the C310 action (-40106) were rejected in testing. No change sent."
-            )
-        if args.experimental_c310:
-            if build != C310_BUILD:
-                raise Problem(f"--experimental-c310 requires C310 V1 {C310_BUILD[2]}.")
-            print(f"Experimental C310 switch to {args.ssid!r}. Only the existing SSID was tested.")
-            print("No scan. Verify 2.4 GHz WPA2 coverage. The camera may save a bad password.")
-        else:
-            if build == C310_BUILD:
-                raise Rejected(
-                    "This C310 build rejects scans. Preview with --experimental-c310 first."
-                )
-            scan = await camera.scan()
-            encrypt_password(scan.public_key, b"preview-only")
-            target = choose(scan, args.ssid, args.bssid, args.interface)
-            print(f"Target {target.describe()}")
-            if target.local:
-                print("Only the local adapter saw this radio. Camera coverage is unknown.")
+        scan = await camera.scan(current)
+        # Find an unusable setup key now, not after asking for the Wi-Fi password.
+        encrypt_password(scan.public_key, b"preview-only")
+        target = choose(scan, args.ssid, args.bssid, args.interface)
+        print(f"Target {target.describe()}")
+        if target.local:
+            print("Only the local adapter saw this radio. Camera coverage is unknown.")
         if not args.apply:
             print("Dry run passed. No Wi-Fi password tested or change sent. Use --apply to switch.")
             return 0
 
         confirm(current)
         wifi = secret("Wi-Fi password").encode()
-        if args.experimental_c310:
-            validate_passphrase(wifi)
-        else:
-            # Pin the previewed radio, even when it was the only match before confirmation.
-            fresh = await camera.scan()
-            checked = choose(fresh, args.ssid, target.bssid, args.interface)
-            if checked.local != target.local:
-                raise Problem("Scan source changed. Preview the switch again.")
-            payload = join_payload(checked, fresh.public_key, wifi)
-        if await camera.status() != current:
-            raise Problem("Camera identity or network changed during confirmation.")
+        # Pin the previewed radio, even when it was the only match before confirmation.
+        fresh = await camera.scan(current)
+        checked = choose(fresh, args.ssid, target.bssid, args.interface)
+        if checked != target:
+            raise Problem("The access point's details changed. Preview the switch again.")
+        payload = join_payload(checked, fresh.public_key, wifi)
+        if checked.local and await camera.status() != current:
+            raise Problem("Camera identity or network changed during the adapter scan.")
         print("Submitting one Wi-Fi change...", flush=True)
         try:
-            if args.experimental_c310:
-                await camera.join_c310(args.ssid, wifi)
-            else:
-                await camera.join(payload)
+            await camera.join(payload)
         except Unavailable:
             print("No reliable reply. Checking the camera without resending.")
         else:
-            print("Camera acknowledged the request. Checking the new connection.")
+            print("Request sent. Checking the new connection.")
     return await verify(args, password, current)
 
 
